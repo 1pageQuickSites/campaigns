@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>IX_Cr3@mP!e — Campaign Sender</title>
+<style>
+  body{font-family:Inter,system-ui,Arial;max-width:960px;margin:24px auto;padding:12px;}
+  h1{font-size:20px}
+  .grid{display:grid;grid-template-columns:1fr 320px;gap:16px}
+  label{display:block;margin:8px 0;font-weight:600}
+  input,textarea,select{width:100%;padding:8px;border:1px solid #ddd;border-radius:6px}
+  button{padding:10px 14px;border-radius:8px;border:0;background:#0b63ff;color:#fff;cursor:pointer}
+  pre{background:#f7f7f8;padding:8px;border-radius:6px;overflow:auto}
+  table{width:100%;border-collapse:collapse;margin-top:8px}
+  td,th{padding:6px;border-bottom:1px solid #eee;text-align:left}
+  small{color:#666}
+  .muted{color:#666;font-size:13px}
+  .danger{background:#ff4d4f}
+  .success{background:#36b37e}
+</style>
+</head>
+<body>
+  <h1>IX_Cr3@mP!e — Single-page Campaign Sender</h1>
+  <p class="muted">Upload recipients CSV (headers: <code>email,name</code>), add campaign title/subject/body. Choose send mode: EmailJS (client) or Webhook (server).</p>
+
+  <div class="grid">
+    <div>
+      <label>Campaign Title</label>
+      <input id="campaignTitle" placeholder="e.g. July Hiring Push" value="" />
+
+      <label>From name (will appear in recipients' inbox)</label>
+      <input id="fromName" value="IX_Cr3@mP!e" />
+
+      <label>Subject</label>
+      <input id="subject" placeholder="Subject line" />
+
+      <label>Message (plain text or basic HTML)</label>
+      <textarea id="body" rows="8" placeholder="Write your newsletter...">Hello {{name}},\n\nWe have new remote jobs available. Apply now!\n\n— IX_Cr3@mP!e</textarea>
+
+      <label>Recipients CSV (upload)</label>
+      <input id="csvFile" type="file" accept=".csv,text/csv" />
+
+      <label>Send Mode</label>
+      <select id="sendMode">
+        <option value="emailjs">Send with EmailJS (client-side)</option>
+        <option value="webhook">Send via your Webhook (server-side SMTP)</option>
+      </select>
+
+      <!-- EmailJS config -->
+      <div id="emailjsConfig" style="margin-top:12px">
+        <label>EmailJS - User ID</label>
+        <input id="emailjs_user" placeholder="user_xxxx (from EmailJS)" />
+        <label>EmailJS - Service ID</label>
+        <input id="emailjs_service" placeholder="service_xxx" />
+        <label>EmailJS - Template ID</label>
+        <input id="emailjs_template" placeholder="template_xxx" />
+        <small class="muted">Sign up at <a href="https://www.emailjs.com" target="_blank">EmailJS</a>, create a template with variables: <code>to_email</code>, <code>to_name</code>, <code>subject</code>, <code>message</code>.</small>
+      </div>
+
+      <!-- Webhook config -->
+      <div id="webhookConfig" style="display:none;margin-top:12px">
+        <label>Webhook URL (your server endpoint)</label>
+        <input id="webhook_url" placeholder="https://your-domain.com/send_campaign" />
+        <label>Webhook Secret (shared secret)</label>
+        <input id="webhook_secret" placeholder="supersecretstring" />
+        <small class="muted">Your server should accept POST JSON with payload described below and verify the secret header <code>X-WEBHOOK-SECRET</code>.</small>
+      </div>
+
+      <div style="margin-top:12px;display:flex;gap:8px;">
+        <button id="sendBtn">Send Campaign</button>
+        <button id="previewBtn" style="background:#222">Preview list</button>
+        <button id="generateCurl" style="background:#e6a700">Generate webhook cURL</button>
+      </div>
+
+      <div style="margin-top:12px">
+        <small class="muted">Note: Sending a real campaign sends **individual** messages (one per recipient). Use test addresses first.</small>
+      </div>
+    </div>
+
+    <div>
+      <div style="background:#f8fafc;padding:10px;border-radius:8px">
+        <strong>Campaign Log</strong>
+        <div id="log" style="margin-top:8px;max-height:360px;overflow:auto"></div>
+      </div>
+
+      <div style="margin-top:12px;background:#fff;padding:10px;border-radius:8px">
+        <strong>Recipients Preview</strong>
+        <div id="preview" style="margin-top:8px"></div>
+      </div>
+
+      <div style="margin-top:12px;background:#fff;padding:10px;border-radius:8px">
+        <strong>How to connect GPT / Automation</strong>
+        <ol>
+          <li>Create & host the server webhook (Node example below) and protect it with <code>WEBHOOK_SECRET</code>.</li>
+          <li>From any automation (Zapier, Pipedream, or a ChatGPT plugin you build) POST to that webhook with the JSON payload (see Generate cURL).</li>
+          <li>Once your webhook is live, tell your automation/assistant to call it to trigger sending instantly.</li>
+        </ol>
+      </div>
+    </div>
+  </div>
+
+  <hr/>
+
+  <h3>Raw generated webhook payload (example)</h3>
+  <pre id="rawPayload">{}</pre>
+
+<script>
+/* Minimal CSV parser */
+function parseCSV(text){
+  const lines = text.split(/\r?\n/).filter(l=>l.trim()!=='');
+  const headers = lines[0].split(',').map(h=>h.trim());
+  const rows = lines.slice(1).map(line=>{
+    const cols = line.split(',').map(c=>c.trim());
+    const obj = {};
+    headers.forEach((h,i)=> obj[h]=cols[i]||'');
+    return obj;
+  });
+  return rows;
+}
+
+const csvInput = document.getElementById('csvFile');
+let recipients = [];
+
+csvInput.addEventListener('change', e=>{
+  const f = e.target.files[0];
+  if(!f) return;
+  const reader = new FileReader();
+  reader.onload = (ev)=>{
+    try{
+      recipients = parseCSV(ev.target.result);
+      renderPreview();
+      log(`Loaded ${recipients.length} recipients`);
+    }catch(err){ log('CSV parse error: '+err) }
+  };
+  reader.readAsText(f);
+});
+
+function renderPreview(){
+  const box = document.getElementById('preview');
+  if(!recipients.length){ box.innerHTML='<small class="muted">No recipients loaded.</small>'; return; }
+  let html = '<table><tr><th>Email</th><th>Name</th></tr>';
+  recipients.slice(0,50).forEach(r=>{
+    html += `<tr><td>${r.email||''}</td><td>${r.name||''}</td></tr>`;
+  });
+  html += '</table>';
+  box.innerHTML = html;
+}
+
+function log(msg, type='info'){
+  const l = document.getElementById('log');
+  const time = new Date().toLocaleString();
+  const entry = document.createElement('div');
+  entry.innerHTML = `<small>[${time}]</small> ${msg}`;
+  l.prepend(entry);
+}
+
+/* Send Mode toggle */
+const sendMode = document.getElementById('sendMode');
+sendMode.addEventListener('change', e=>{
+  document.getElementById('emailjsConfig').style.display = e.target.value==='emailjs' ? 'block':'none';
+  document.getElementById('webhookConfig').style.display = e.target.value==='webhook' ? 'block':'none';
+});
+
+/* Prepare payload preview */
+function buildPayload(){
+  const payload = {
+    campaign_title: document.getElementById('campaignTitle').value || '',
+    from_name: document.getElementById('fromName').value || 'IX_Cr3@mP!e',
+    subject: document.getElementById('subject').value || '',
+    body: document.getElementById('body').value || '',
+    recipients: recipients.map(r=>({email:r.email,name:r.name||''})),
+    sent_at: new Date().toISOString()
+  };
+  document.getElementById('rawPayload').textContent = JSON.stringify(payload,null,2);
+  return payload;
+}
+
+document.getElementById('previewBtn').addEventListener('click', ()=> {
+  buildPayload();
+  renderPreview();
+  log('Prepared payload preview');
+});
+
+document.getElementById('generateCurl').addEventListener('click', ()=>{
+  const url = document.getElementById('webhook_url').value || 'https://your-server.example.com/send_campaign';
+  const secret = document.getElementById('webhook_secret').value || 'WEBHOOK_SECRET';
+  const payload = buildPayload();
+  const curl = `curl -X POST "${url}" \\
+  -H "Content-Type: application/json" \\
+  -H "X-WEBHOOK-SECRET: ${secret}" \\
+  -d '${JSON.stringify(payload).replace(/'/g,"\\'")}'`;
+  navigator.clipboard?.writeText(curl);
+  alert('cURL copied to clipboard. Use it to trigger your webhook.');
+  log('Generated webhook cURL (copied to clipboard)');
+});
+
+/* EmailJS send (client-side) */
+async function sendWithEmailJS(payload){
+  const user = document.getElementById('emailjs_user').value.trim();
+  const service = document.getElementById('emailjs_service').value.trim();
+  const template = document.getElementById('emailjs_template').value.trim();
+  if(!user||!service||!template){ alert('Fill EmailJS config'); return; }
+  // load emailjs sdk via script tag if needed
+  if(!window.emailjs){
+    await new Promise((res)=>{
+      const s = document.createElement('script');
+      s.src = 'https://cdn.emailjs.com/dist/email.min.js';
+      s.onload = ()=>{ emailjs.init(user); res(); };
+      document.head.appendChild(s);
+    });
+  }
+  log('Sending via EmailJS...');
+  for(const r of payload.recipients){
+    const vars = {
+      to_email: r.email,
+      to_name: r.name,
+      subject: payload.subject,
+      message: payload.body.replace(/\{\{name\}\}/g, r.name||''),
+      campaign_title: payload.campaign_title,
+      from_name: payload.from_name
+    };
+    try{
+      await emailjs.send(service, template, vars);
+      log(`SENT (EmailJS) -> ${r.email}`);
+    }catch(err){
+      log(`FAILED (EmailJS) -> ${r.email} : ${err}`);
+    }
+  }
+  alert('EmailJS send loop complete (see log).');
+}
+
+/* Webhook trigger (POST payload to your server) */
+async function sendToWebhook(payload){
+  const url = document.getElementById('webhook_url').value.trim();
+  const secret = document.getElementById('webhook_secret').value.trim();
+  if(!url||!secret){ alert('Enter webhook URL and secret'); return; }
+  log('Posting payload to webhook...');
+  try{
+    const resp = await fetch(url, {
+      method:'POST',
+      headers:{'Content-Type':'application/json','X-WEBHOOK-SECRET':secret},
+      body: JSON.stringify(payload)
+    });
+    const text = await resp.text();
+    if(resp.ok){
+      log(`Webhook accepted: ${text}`);
+      alert('Webhook accepted: server will send emails.');
+    } else {
+      log(`Webhook error ${resp.status}: ${text}`);
+      alert('Webhook responded with error. See log.');
+    }
+  }catch(err){
+    log('Webhook POST failed: '+err);
+    alert('Webhook POST failed: '+err);
+  }
+}
+
+document.getElementById('sendBtn').addEventListener('click', async ()=>{
+  if(!recipients.length){ alert('Upload recipients CSV (email,name) first.'); return; }
+  const payload = buildPayload();
+  const mode = document.getElementById('sendMode').value;
+  if(mode==='emailjs'){
+    if(!confirm('Send using EmailJS? This will send real messages. Test first.')) return;
+    await sendWithEmailJS(payload);
+  } else {
+    if(!confirm('Trigger your hosted webhook to send? This will call your server to actually send messages.')) return;
+    await sendToWebhook(payload);
+  }
+});
+</script>
+
+<!-- Below is a small "how to" snippet for server. This is informational only. -->
+<hr/>
+<h3>Server (recommended) — Node.js example (info)</h3>
+<pre>
+/* server.js (Node/Express) - save separately, host on Vercel/Render/Railway */
+const express = require('express');
+const bodyParser = require('body-parser');
+const nodemailer = require('nodemailer');
+
+const app = express();
+app.use(bodyParser.json({limit:'10mb'}));
+
+const GMAIL_USER = process.env.GMAIL_USER; // iworkremote2@gmail.com
+const GMAIL_APP_PASS = process.env.GMAIL_APP_PASS; // app password
+const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET; // secret used to protect endpoint
+
+const transporter = nodemailer.createTransport({
+  service: 'gmail',
+  auth: { user: GMAIL_USER, pass: GMAIL_APP_PASS }
+});
+
+app.post('/send_campaign', async (req, res) => {
+  const secret = req.header('X-WEBHOOK-SECRET');
+  if(secret !== WEBHOOK_SECRET) return res.status(401).send('unauthorized');
+
+  const { campaign_title, from_name, subject, body, recipients } = req.body;
+  if(!recipients || !recipients.length) return res.status(400).send('no recipients');
+
+  for(const r of recipients){
+    const personalized = (body||'').replace(/\\{\\{name\\}\\}/g, r.name || '');
+    const mail = {
+      from: `${from_name} <${GMAIL_USER}>`,
+      to: r.email,
+      subject,
+      text: personalized
+    };
+    try{
+      await transporter.sendMail(mail);
+      console.log('SENT ->', r.email);
+    }catch(e){
+      console.error('ERR ->', r.email, e);
+    }
+  }
+  res.send('accepted');
+});
+
+app.listen(process.env.PORT||3000, ()=>console.log('listening'));
+</pre>
+
+</body>
+</html>
